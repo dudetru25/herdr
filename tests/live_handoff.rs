@@ -390,6 +390,17 @@ fn saved_plugin_ids(registry_path: &Path) -> Vec<String> {
     ids
 }
 
+fn send_pane_line(socket_path: &Path, pane_id: &str, id: &str, text: &str) {
+    assert_ok(request(
+        socket_path,
+        serde_json::json!({
+            "id": id,
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": text, "keys": ["Enter"]}
+        }),
+    ));
+}
+
 fn wait_for_output(socket_path: &Path, pane_id: &str, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut last_text = String::new();
@@ -440,6 +451,14 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> Strin
         "{} did not contain {needle:?}; last text was {last_text:?}",
         path.display()
     );
+}
+
+fn wait_for_child_pid(path: &Path, label: &str) -> u32 {
+    // Shell redirection creates the file before echo writes the PID.
+    let record = wait_for_file_contains(path, "\n", Duration::from_secs(5));
+    let (actual, pid) = record.trim_end().split_once(' ').expect("child PID record");
+    assert_eq!(actual, label);
+    pid.parse().expect("numeric child PID")
 }
 
 fn wait_for_file_occurrences(
@@ -949,17 +968,8 @@ fn live_handoff_preserves_pane_process_io() {
             "params": {"pane_id": second_pane_id, "text": second_command, "keys": ["Enter"]}
         }),
     ));
-    wait_for_file_contains(&marker, "READY", Duration::from_secs(5));
-    wait_for_file_contains(&second_marker, "SECOND_READY", Duration::from_secs(5));
-    let pid_text = fs::read_to_string(&marker).unwrap();
-    let child_pid: u32 = pid_text.split_whitespace().last().unwrap().parse().unwrap();
-    let second_pid_text = fs::read_to_string(&second_marker).unwrap();
-    let second_child_pid: u32 = second_pid_text
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let child_pid = wait_for_child_pid(&marker, "READY");
+    let second_child_pid = wait_for_child_pid(&second_marker, "SECOND_READY");
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
     assert_eq!(unsafe { libc::kill(second_child_pid as libc::pid_t, 0) }, 0);
 
@@ -1331,7 +1341,7 @@ fn live_handoff_keeps_unmanaged_agent_name_bound_to_saved_session() {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 30\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\nread -r line\n",
             started_marker.display()
         ),
     )
@@ -1362,6 +1372,26 @@ fn live_handoff_keeps_unmanaged_agent_name_bound_to_saved_session() {
         }),
     ));
     support::wait_for_file(&started_marker, Duration::from_secs(5));
+    // Observe the unmanaged process before the first hook can supply its identity.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = request(
+            &api_socket,
+            serde_json::json!({
+                "id": "test:agent:wait-for-process",
+                "method": "agent.get",
+                "params": {"target": pane_id}
+            }),
+        );
+        if response.get("result").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent process was not detected: {response}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_ok(request(
         &api_socket,
         serde_json::json!({
@@ -1392,25 +1422,6 @@ fn live_handoff_keeps_unmanaged_agent_name_bound_to_saved_session() {
             }
         }),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let response = request(
-            &api_socket,
-            serde_json::json!({
-                "id": "test:agent:wait-for-process",
-                "method": "agent.get",
-                "params": {"target": pane_id}
-            }),
-        );
-        if response.get("result").is_some() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "agent process was not detected: {response}"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
     assert_ok(request(
         &api_socket,
         serde_json::json!({
@@ -1478,6 +1489,7 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("herdr.sock");
+    let shell_ready = base.join("shell-ready");
     let started_marker = base.join("agent-started");
     let exited_marker = base.join("agent-exited");
     let shell_marker = base.join("shell-after-agent");
@@ -1487,7 +1499,7 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 1\necho exited > {}\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\nread -r command && [ \"$command\" = done ] || exit 1\necho exited > {}\n",
             started_marker.display(),
             exited_marker.display()
         ),
@@ -1518,6 +1530,15 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
         .unwrap()
         .to_string();
 
+    // A workspace can exist before its shell owns the foreground process group.
+    send_pane_line(
+        &api_socket,
+        &pane_id,
+        "test:pane:shell-ready",
+        &format!(": > {}", shell_ready.display()),
+    );
+    support::wait_for_file(&shell_ready, Duration::from_secs(5));
+
     let started = request(
         &api_socket,
         serde_json::json!({
@@ -1540,17 +1561,16 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
+    // Keep the agent alive until the replacement server can deliver input.
+    send_pane_line(&api_socket, &pane_id, "test:pane:finish-agent", "done");
     support::wait_for_file(&exited_marker, Duration::from_secs(5));
-    thread::sleep(Duration::from_millis(300));
 
-    assert_ok(request(
+    send_pane_line(
         &api_socket,
-        serde_json::json!({
-            "id": "test:pane:shell-after-agent",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": format!("echo alive > {}", shell_marker.display()), "keys": ["Enter"]}
-        }),
-    ));
+        &pane_id,
+        "test:pane:shell-after-agent",
+        &format!("echo alive > {}", shell_marker.display()),
+    );
     support::wait_for_file(&shell_marker, Duration::from_secs(5));
 
     let _ = request(
@@ -1588,18 +1608,11 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
         .unwrap()
         .to_string();
     let command = format!(
-        "sh -c 'echo started > {}; sleep 1; echo exited > {}'",
+        "sh -c 'echo started > {}; read -r command && [ \"$command\" = done ] && echo exited > {}'",
         started_marker.display(),
         exited_marker.display()
     );
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run-foreground",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
-        }),
-    ));
+    send_pane_line(&api_socket, &pane_id, "test:pane:run-foreground", &command);
     support::wait_for_file(&started_marker, Duration::from_secs(5));
 
     assert_ok(request(
@@ -1608,16 +1621,15 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
+    send_pane_line(&api_socket, &pane_id, "test:pane:finish-foreground", "done");
     support::wait_for_file(&exited_marker, Duration::from_secs(5));
 
-    assert_ok(request(
+    send_pane_line(
         &api_socket,
-        serde_json::json!({
-            "id": "test:pane:shell-after-foreground",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": format!("echo alive > {}", shell_marker.display()), "keys": ["Enter"]}
-        }),
-    ));
+        &pane_id,
+        "test:pane:shell-after-foreground",
+        &format!("echo alive > {}", shell_marker.display()),
+    );
     support::wait_for_file(&shell_marker, Duration::from_secs(5));
 
     let _ = request(
@@ -1837,9 +1849,7 @@ fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
             "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
         }),
     ));
-    support::wait_for_file(&marker, Duration::from_secs(5));
-    let pid_text = fs::read_to_string(&marker).unwrap();
-    let child_pid: u32 = pid_text.split_whitespace().last().unwrap().parse().unwrap();
+    let child_pid = wait_for_child_pid(&marker, "READY");
 
     let failed = request(
         &api_socket,
@@ -1928,9 +1938,7 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
             "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
         }),
     ));
-    support::wait_for_file(&marker, Duration::from_secs(5));
-    let pid_text = fs::read_to_string(&marker).unwrap();
-    let child_pid: u32 = pid_text.split_whitespace().last().unwrap().parse().unwrap();
+    let child_pid = wait_for_child_pid(&marker, "READY");
 
     let failed = request(
         &api_socket,

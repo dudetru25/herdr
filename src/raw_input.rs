@@ -221,6 +221,8 @@ pub(crate) struct RawInputByteFramer {
     buffer: Vec<u8>,
     discard_until: Option<ControlStringFamily>,
     discard_oversized_bracketed_paste: bool,
+    // First possible terminator byte in a pending paste, or zero outside a paste.
+    paste_scan_from: usize,
     discarded_tail_bytes: usize,
     lone_escape_recently_flushed: bool,
     host_color_replies_awaited: u16,
@@ -290,10 +292,8 @@ impl RawInputByteFramer {
         starts_with_incomplete_sgr_mouse_sequence(&self.buffer)
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn has_pending_bracketed_paste(&self) -> bool {
-        self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
+        self.paste_scan_from != 0
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
@@ -360,9 +360,7 @@ impl RawInputByteFramer {
             return chunks;
         }
 
-        if self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
-        {
+        if self.has_pending_bracketed_paste() {
             tracing::trace!(
                 len = self.buffer.len(),
                 "waiting for bracketed paste terminator"
@@ -529,35 +527,37 @@ impl RawInputByteFramer {
             }
 
             if self.buffer.starts_with(BRACKETED_PASTE_START) {
-                if let Some(end) = find_subsequence(&self.buffer, BRACKETED_PASTE_END) {
-                    let paste_len = end.saturating_sub(BRACKETED_PASTE_START.len());
-                    if paste_len > crate::protocol::MAX_INPUT_PAYLOAD {
+                let from = std::mem::take(&mut self.paste_scan_from);
+                let Some(offset) = find_subsequence(&self.buffer[from..], BRACKETED_PASTE_END)
+                else {
+                    // A partial terminator may span reads. Recheck only that suffix next time.
+                    let confirmed = self.buffer.len()
+                        - possible_terminator_prefix_len(&self.buffer, BRACKETED_PASTE_END);
+                    if confirmed - BRACKETED_PASTE_START.len() <= crate::protocol::MAX_INPUT_PAYLOAD
+                    {
+                        self.paste_scan_from = confirmed;
+                    } else {
                         tracing::warn!(
-                            size = paste_len,
+                            size_at_least = self.buffer.len() - BRACKETED_PASTE_START.len(),
                             max = crate::protocol::MAX_INPUT_PAYLOAD,
-                            "discarding oversized bracketed paste"
+                            "discarding oversized bracketed paste until its terminator"
                         );
-                        self.buffer.drain(..end + BRACKETED_PASTE_END.len());
-                        continue;
+                        self.discard_oversized_bracketed_paste = true;
+                        self.buffer.drain(..confirmed);
                     }
-                } else if self
-                    .buffer
-                    .len()
-                    .saturating_sub(BRACKETED_PASTE_START.len())
-                    .saturating_sub(possible_terminator_prefix_len(
-                        &self.buffer,
-                        BRACKETED_PASTE_END,
-                    ))
-                    > crate::protocol::MAX_INPUT_PAYLOAD
-                {
-                    tracing::warn!(
-                        size_at_least = self.buffer.len() - BRACKETED_PASTE_START.len(),
-                        max = crate::protocol::MAX_INPUT_PAYLOAD,
-                        "discarding oversized bracketed paste until its terminator"
-                    );
-                    self.discard_oversized_bracketed_paste = true;
-                    retain_possible_terminator_prefix(&mut self.buffer, BRACKETED_PASTE_END);
                     break;
+                };
+
+                let end = from + offset;
+                let paste_len = end - BRACKETED_PASTE_START.len();
+                if paste_len > crate::protocol::MAX_INPUT_PAYLOAD {
+                    tracing::warn!(
+                        size = paste_len,
+                        max = crate::protocol::MAX_INPUT_PAYLOAD,
+                        "discarding oversized bracketed paste"
+                    );
+                    self.buffer.drain(..end + BRACKETED_PASTE_END.len());
+                    continue;
                 }
             }
 
@@ -2191,45 +2191,26 @@ mod tests {
     }
 
     #[test]
-    fn chunked_bracketed_paste_waits_for_terminator() {
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut buffer = Vec::new();
+    fn chunked_paste_survives_timeouts_at_every_terminator_split() {
+        for split in 0..BRACKETED_PASTE_END.len() {
+            let mut framer = RawInputFramer::for_host_input();
+            assert!(framer.push(b"\x1b[200~hello\nworld\x1b[20").is_empty());
+            assert!(framer.push(&BRACKETED_PASTE_END[..split]).is_empty());
+            assert!(framer.flush_timeout().is_empty());
+            assert!(framer.has_pending_bracketed_paste());
 
-        drain_chunk(&mut buffer, &tx, b"\x1b[200~hello");
-        assert_eq!(buffer, b"\x1b[200~hello");
-        assert!(collect_events(&mut rx).is_empty());
-
-        drain_chunk(&mut buffer, &tx, b"\x1b[201~");
-        assert!(buffer.is_empty());
-        let events = collect_events(&mut rx);
-        assert_eq!(events.len(), 1);
-        let RawInputEvent::Paste(text) = &events[0] else {
-            panic!("expected paste");
-        };
-        assert_eq!(text, "hello");
-    }
-
-    #[test]
-    fn incomplete_bracketed_paste_is_not_flushed_on_timeout() {
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut buffer = Vec::new();
-
-        drain_chunk(&mut buffer, &tx, b"\x1b[200~hello\nworld");
-        assert_eq!(buffer, b"\x1b[200~hello\nworld");
-        assert!(collect_events(&mut rx).is_empty());
-
-        flush_incomplete_buffer(&mut buffer, &tx);
-        assert_eq!(buffer, b"\x1b[200~hello\nworld");
-        assert!(collect_events(&mut rx).is_empty());
-
-        drain_chunk(&mut buffer, &tx, b"\x1b[201~");
-        assert!(buffer.is_empty());
-        let events = collect_events(&mut rx);
-        assert_eq!(events.len(), 1);
-        let RawInputEvent::Paste(text) = &events[0] else {
-            panic!("expected paste");
-        };
-        assert_eq!(text, "hello\nworld");
+            let mut tail = BRACKETED_PASTE_END[split..].to_vec();
+            tail.extend_from_slice(b"\x1b[200~next\x1b[201~");
+            let events = framer.push(&tail);
+            let [RawInputEvent::Paste(first), RawInputEvent::Paste(second)] = events.as_slice()
+            else {
+                panic!("expected two pastes at split {split}");
+            };
+            assert_eq!(first, "hello\nworld\x1b[20");
+            assert_eq!(second, "next");
+            assert!(!framer.has_pending_input());
+            assert!(!framer.has_pending_bracketed_paste());
+        }
     }
 
     #[test]
@@ -2275,7 +2256,9 @@ mod tests {
             crate::protocol::MAX_INPUT_PAYLOAD,
         ));
 
-        assert!(framer.push(&input).is_empty());
+        for chunk in input.chunks(4096) {
+            assert!(framer.push(chunk).is_empty());
+        }
         assert!(framer.push(&BRACKETED_PASTE_END[..4]).is_empty());
         assert!(!framer.discard_oversized_bracketed_paste);
 
